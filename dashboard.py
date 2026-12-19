@@ -12,6 +12,7 @@ import paho.mqtt.client as mqtt
 from flask import Flask, request, render_template, abort
 
 from data_check import load_sensor, SENSORS
+from forecast import associations, forecast
 from publisher import TOPIC
 from subscriber import parse_record, create_table, store_reading
 
@@ -244,7 +245,9 @@ def analysis():
     except ValueError as error:
         return {"error": str(error)}, 400
     stats = [[min(col), sum(col) / len(col), max(col)] for col in zip(*(r[1:] for r in rows))]
-    return dict(count=len(rows), last=rows[-1] if rows else None, stats=stats, points=hourly(rows))
+    points = hourly(rows)
+    return dict(count=len(rows), last=rows[-1] if rows else None, stats=stats, points=points,
+                model=forecast(points), correlations=associations(rows))
 
 
 if __name__ == "__main__":
