@@ -4,12 +4,16 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>知候 · 环境监测台</title>
 <link href="/static/style.css" rel="stylesheet">
+<canvas id="sky" aria-hidden="true"></canvas>
 <header><div class="wrap bar">
   <strong><svg width="32" height="32" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="10" fill="#57dfc5"/><path d="M5 17h5l4-9 4 16 4-10 2 3h3" fill="none" stroke="#12353b" stroke-width="2.5" stroke-linejoin="round"/></svg>知候 <small>环境监测台</small></strong>
   <nav><a href="#pub">数据发布</a><a href="#sub">实时订阅</a><a href="#analysis">数据分析</a></nav>
   <span id="health">正在连接</span>
 </div></header>
 <main class="wrap">
+<div class="mast"><div>✦　ZHI HOU　/　WEATHER STATION　✦</div>
+<canvas id="sign" width="150" height="30" aria-label="知候气象站"></canvas>
+<div class="slots"><span>城</span><span>市</span><span>观</span><span>测</span></div></div>
 <div id="error" role="alert" hidden></div>
 {% for id, title, verb in [('pub','数据发布','发布'),('sub','实时订阅','订阅')] %}
 <section id="{{ id }}" hidden>
@@ -61,9 +65,15 @@
       <div id="chart"></div>
       <p id="note"></p>
     </div>
+    <div class="insights">
+      <div class="box"><h2>未来 6 小时 · 递推预测</h2><div id="future"></div></div>
+      <div class="box"><h2>传感器相关性 · Pearson r</h2><div id="pairs"></div>
+      <p>按所选时段的完整记录计算。正值代表同向变化，负值代表反向变化，相关性不能证明因果关系。</p></div>
+    </div>
   </div>
 </section>
 </main>
 <script src="/static/dist/echarts.min.js"></script>
+<script src="/static/sky.js"></script>
 <script src="/static/app.js"></script>
 </html>

@@ -2,7 +2,7 @@ const $ = selector => document.querySelector(selector);
 const all = selector => document.querySelectorAll(selector);
 const names = ['温度','相对湿度','气压'];
 const units = ['°C','%','hPa'];
-const colors = ['#d46330','#097eaa','#087f73'];
+const colors = ['#ffad72','#73ceff','#75e3c7'];
 const format = value => value == null ? '—' : value.toFixed(1);
 let page, chart, data, index = 0, source = 'raw', queryId = 0;
 
@@ -26,8 +26,8 @@ async function api(url, body) {
 function displayJob(kind, state) {
   const root = $('#'+kind);
   const get = selector => root.querySelector(selector);
-  get('.status').textContent = state.status;
   get('.status').classList.toggle('idle', !state.active);
+  get('.status').textContent = state.status;
   get('fieldset').disabled = state.active;
   if (state.active) {
     for (const [key,value] of Object.entries(state.settings))
@@ -88,21 +88,38 @@ function draw() {
       <small>均值 ${mean}　范围 ${low} ~ ${high}</small></button>`;
   }).join('');
   all('#cards button').forEach((b,i) => b.onclick = () => {index=i; draw();});
-  const points = data.points.map(([t,a,b])=>[t,a?.[index]??null,b?.[index]??null]);
-  const errors = points.filter(p=>p[2]!=null).map(p=>Math.abs(p[1]-p[2]));
-  $('#chartTitle').textContent = names[index]+'趋势 · '+units[index];
-  $('#metric').textContent = errors.length ? '平均绝对误差 '+format(errors.reduce((a,b)=>a+b,0)/errors.length)+' '+units[index]+' · '+errors.length+' 个对照时段' : '暂无可对照时段';
-  $('#note').textContent = '实测线按小时取平均值。预测线使用所选范围内前一天同一小时的均值，缺少对应数据时留空。默认展示最近约 168 个小时点，拖动底部滑块调整范围。';
+  const model = data.model;
+  const points = data.points.map(([t,a,b])=>[
+    t,a?.[index]??null,(model ? model.predicted[t] : b)?.[index]??null
+  ]);
+  const unit=units[index];
+  $('#chartTitle').textContent = names[index]+'趋势 · '+unit;
+  $('#metric').textContent = model
+    ? 'MAE '+model.mae[index].toFixed(2)+' '+unit+'　RMSE '+model.rmse[index].toFixed(2)+' '+unit+'　昨日同期 MAE '+model.baseline[index].toFixed(2)+' '+unit
+    : '样本不足，显示昨日同期基线';
+  $('#note').textContent = (model
+    ? '岭回归使用前 '+model.train+' 个有效小时训练，从 '+model.start.replace('T',' ')+' 起逐小时预测，误差取自 '+model.count+' 个测试点。'
+    : '按小时取均值，至少需要 48 个具备完整滞后特征的小时才能训练。')+' 拖动下方滑块可调整时间范围。';
+  $('#future').innerHTML = model?.future.length ? model.future.map(([t,v])=>
+    `<div class="readout">${t.slice(0,16).replace('T',' ')}<em>${format(v[index])} ${unit}</em></div>`).join('')+
+    '<p>从所选数据的末小时向后推算，缺少必要读数时停止。上方单步误差不代表多步精度。</p>' :
+    '<p>暂无可用预测，请选择包含更多连续小时的日期范围。</p>';
+  $('#pairs').innerHTML = data.correlations.map((r,i)=>{
+    const value = r??0;
+    return `<div class="readout">${['温度 × 湿度','温度 × 气压','湿度 × 气压'][i]}
+      <i style="--x:${50+Math.min(0,value)*50}%;--w:${Math.abs(value)*50}%;--c:${value<0?'#77ccff':'#ffb570'}"></i>
+      <em>${r==null?'无定义':r.toFixed(3)}</em></div>`;
+  }).join('');
   chart ??= echarts.init($('#chart'));
   chart.resize();
   chart.setOption({
-    animation:false, color:[colors[index],'#8165d4'],
+    animation:false, textStyle:{color:'#b8d3f6'}, color:[colors[index],'#d2adff'],
     tooltip:{trigger:'axis',valueFormatter:v=>v==null?'—':format(v)+' '+units[index]},
-    legend:{right:0,top:0}, grid:{left:12,right:22,top:48,bottom:55,containLabel:true},
-    xAxis:{type:'time',axisLine:{show:false},axisLabel:{color:'#637b86',hideOverlap:true}},
-    yAxis:{type:'value',scale:true,splitLine:{lineStyle:{color:'#e7edef',type:'dashed'}}},
+    legend:{textStyle:{color:'#d2e2fc'},right:0,top:0}, grid:{left:12,right:22,top:48,bottom:55,containLabel:true},
+    xAxis:{type:'time',axisLine:{show:false},axisLabel:{color:'#aec6e8',hideOverlap:true}},
+    yAxis:{axisLabel:{color:'#aec6e8'},type:'value',scale:true,splitLine:{lineStyle:{color:'#354a76',type:'dashed'}}},
     dataZoom:[{type:'slider',start:Math.max(0,100-16800/points.length),end:100,bottom:4,height:22,borderColor:'transparent',brushSelect:false}],
-    series:['实测均值','预测值'].map((name,i)=>({
+    series:['实测均值',model?'单步预测':'昨日同期'].map((name,i)=>({
       name,type:'line',symbol:'circle',symbolSize:5,showSymbol:points.length<50,
       lineStyle:{width:2,type:i?'dashed':'solid'},sampling:'lttb',
       data:points.map(p=>[p[0],p[i+1]]),
