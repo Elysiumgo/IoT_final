@@ -37,6 +37,23 @@ def parse_record(payload: bytes) -> tuple[str, float, float, float]:
     return timestamp, *values
 
 
+def store_reading(connection, values):
+    with connection:
+        connection.execute(
+            "INSERT INTO readings (timestamp, temperature, humidity, pressure) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(timestamp) DO UPDATE SET temperature=excluded.temperature, "
+            "humidity=excluded.humidity, pressure=excluded.pressure", values,
+        )
+
+
+def create_table(connection):
+    connection.execute(
+        "CREATE TABLE IF NOT EXISTS readings ("
+        "timestamp TEXT PRIMARY KEY, temperature REAL NOT NULL, "
+        "humidity REAL NOT NULL, pressure REAL NOT NULL)"
+    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", default="127.0.0.1")
@@ -106,12 +123,7 @@ def main() -> None:
             print(f"Invalid message skipped ({rejected}): {error}", flush=True)
             acknowledge(message)
             return
-        with connection:
-            connection.execute(
-                "INSERT INTO readings (timestamp, temperature, humidity, pressure) VALUES (?, ?, ?, ?) "
-                "ON CONFLICT(timestamp) DO UPDATE SET temperature=excluded.temperature, "
-                "humidity=excluded.humidity, pressure=excluded.pressure", values,
-            )
+        store_reading(connection, values)
         received += 1
         acknowledge(message)
         if args.verbose:
@@ -146,11 +158,7 @@ def main() -> None:
     client.on_message = on_message
     try:
         connection = sqlite3.connect(args.db)
-        connection.execute(
-            "CREATE TABLE IF NOT EXISTS readings ("
-            "timestamp TEXT PRIMARY KEY, temperature REAL NOT NULL, "
-            "humidity REAL NOT NULL, pressure REAL NOT NULL)"
-        )
+        create_table(connection)
         rows = connection.execute("SELECT COUNT(*) FROM readings").fetchone()[0]
         print(f"Database: {args.db.resolve()}, existing rows={rows}", flush=True)
         print(f"Connecting to {args.host}:{args.port} ...", flush=True)
