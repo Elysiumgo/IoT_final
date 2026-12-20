@@ -1,131 +1,254 @@
-"""Serve a local dashboard for the MQTT readings stored by subscriber.py."""
-
-import argparse
+"""Local web console for the environment MQTT project."""
 import json
-import math
 import sqlite3
-from datetime import datetime, timedelta
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from collections import deque
+from contextlib import closing
+from datetime import datetime, timedelta, date
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from threading import Event, RLock, Thread
+from time import monotonic
+
+import paho.mqtt.client as mqtt
+from flask import Flask, request, render_template, abort
+
+from data_check import load_sensor, SENSORS
+from forecast import associations, forecast
+from publisher import TOPIC
+from subscriber import parse_record, create_table, store_reading
+
+app = Flask(__name__)
+app.config.update(DATABASE=Path(__file__).with_name("measurements.db"),
+                  TRUSTED_HOSTS=["localhost", "127.0.0.1"], MAX_CONTENT_LENGTH=8192)
 
 
-ROOT = Path(__file__).parent
-SENSORS = ("temperature", "humidity", "pressure")
-WINDOWS = {"24h": timedelta(hours=24), "7d": timedelta(days=7), "30d": timedelta(days=30)}
+def aligned():
+    series = [load_sensor(name)[0] for name in SENSORS]
+    return [(t, *(s[t] for s in series)) for t in sorted(set.intersection(*map(set, series)))]
 
 
-def correlation(rows: list[tuple], first: int, second: int) -> float | None:
-    if len(rows) < 2:
-        return None
-    xs = [row[first] for row in rows]
-    ys = [row[second] for row in rows]
-    xmean = sum(xs) / len(xs)
-    ymean = sum(ys) / len(ys)
-    numerator = sum((x - xmean) * (y - ymean) for x, y in zip(xs, ys))
-    xspread = sum((x - xmean) ** 2 for x in xs)
-    yspread = sum((y - ymean) ** 2 for y in ys)
-    if not xspread or not yspread:
-        return None
-    return numerator / math.sqrt(xspread * yspread)
+DATA = aligned()
 
 
-def get_readings(db_path: Path, window: str) -> dict:
-    if window not in (*WINDOWS, "all"):
-        raise ValueError("range must be 24h, 7d, 30d, or all")
-    empty = {"range": window, "total": 0, "shown": 0, "latest": None,
-             "readings": [], "stats": None, "correlation": None}
-    if not db_path.is_file():
-        return empty
-    with sqlite3.connect(db_path, timeout=5) as connection:
-        try:
-            latest = connection.execute(
-                "SELECT timestamp, temperature, humidity, pressure "
-                "FROM readings ORDER BY timestamp DESC LIMIT 1"
-            ).fetchone()
-            if latest is None:
-                return empty
-            cutoff = None
-            if window != "all":
-                cutoff = (datetime.fromisoformat(latest[0]) - WINDOWS[window]).isoformat(timespec="seconds")
-            rows = connection.execute(
-                "SELECT timestamp, temperature, humidity, pressure FROM readings "
-                "WHERE (? IS NULL OR timestamp >= ?) ORDER BY timestamp", (cutoff, cutoff)
-            ).fetchall()
-        except sqlite3.OperationalError as error:
-            if "no such table" in str(error):
-                return empty
-            raise
-
-    stats = {}
-    for index, name in enumerate(SENSORS, start=1):
-        values = [row[index] for row in rows]
-        stats[name] = {"min": min(values), "max": max(values),
-                       "mean": sum(values) / len(values),
-                       "change": values[-1] - values[0]}
-    # Keep drawing responsive while computing statistics from every selected row.
-    stride = max(1, math.ceil(len(rows) / 600))
-    sampled = rows[::stride]
-    if sampled[-1] != rows[-1]:
-        sampled.append(rows[-1])
-    return {"range": window, "total": len(rows), "shown": len(sampled),
-            "latest": dict(zip(("timestamp", *SENSORS), latest)),
-            "readings": [dict(zip(("timestamp", *SENSORS), row)) for row in sampled],
-            "stats": stats, "correlation": correlation(rows, 1, 2)}
+def select(rows, params):
+    start = date.fromisoformat(params.get("start") or "0001-01-01")
+    end = date.fromisoformat(params.get("end") or "9999-12-31")
+    if start > end:
+        raise ValueError("结束日期不能早于开始日期")
+    lo, hi = start.isoformat(), end.isoformat()
+    return [row for row in rows if lo <= row[0][:10] <= hi]
 
 
-def make_handler(db_path: Path):
-    class Handler(BaseHTTPRequestHandler):
-        def do_GET(self):
-            url = urlsplit(self.path)
-            if url.path == "/":
-                body = (ROOT / "dashboard.html").read_bytes()
-                content_type = "text/html; charset=utf-8"
-                status = 200
-            elif url.path == "/api/readings":
-                try:
-                    window = parse_qs(url.query).get("range", ["7d"])[0]
-                    result = get_readings(db_path, window)
-                    status = 200
-                except ValueError as error:
-                    result = {"error": str(error)}
-                    status = 400
-                except sqlite3.Error as error:
-                    result = {"error": f"Database unavailable: {error}"}
-                    status = 503
-                body = json.dumps(result, ensure_ascii=False, allow_nan=False).encode("utf-8")
-                content_type = "application/json; charset=utf-8"
+class Job:
+    def __init__(self, kind):
+        self.kind = kind
+        self.lock = RLock()
+        self.stop = Event()
+        self.gate = Event()
+        self.logs = deque(maxlen=60)
+        self.state = dict(status="未启动", active=False, count=0, total=0, rejected=0)
+
+    def update(self, **changes):
+        with self.lock:
+            self.state.update(changes)
+
+    def snapshot(self):
+        with self.lock:
+            return dict(self.state, logs=list(self.logs))
+
+    def control(self, action, params):
+        with self.lock:
+            status = self.state["status"]
+            if action == "start" and not self.state["active"]:
+                host = params.get("host", "").strip()
+                port = int(params.get("port", 1883))
+                topic = params.get("topic", TOPIC).strip()
+                if not host or not 1 <= port <= 65535 or not topic or any(c in topic for c in "+#\0"):
+                    raise ValueError("请检查主机、端口和主题，主题不支持通配符")
+                if self.kind == "pub":
+                    limit = int(params.get("limit", 0))
+                    self.rate = float(params.get("rate", 5))
+                    if limit < 0 or not 0.1 <= self.rate <= 1000:
+                        raise ValueError("条数至少为 0，速率范围为 0.1 到 1000")
+                    self.rows = select(DATA, params)[:limit or None]
+                    if not self.rows:
+                        raise ValueError("所选日期内没有完整记录")
+                self.stop.clear()
+                self.gate.set()
+                self.logs.clear()
+                self.state = dict(active=True, status="连接中", count=0, rejected=0,
+                                  total=len(self.rows) if self.kind == "pub" else 0,
+                                  host=host, port=port, topic=topic, settings=params)
+                Thread(target=self.run, args=(host, port, topic), daemon=True).start()
+            elif action == "stop" and self.state["active"]:
+                self.stop.set()
+                self.gate.set()
+                self.update(status="停止中")
+            elif self.kind == "pub" and action == "pause" and status == "发布中":
+                self.gate.clear()
+                self.update(status="已暂停")
+            elif self.kind == "pub" and action == "resume" and status == "已暂停":
+                self.gate.set()
+                self.update(status="发布中")
             else:
-                body = b"Not found"
-                content_type = "text/plain; charset=utf-8"
-                status = 404
-            self.send_response(status)
-            self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-            self.wfile.write(body)
+                raise ValueError("当前任务状态已改变，请刷新后重试")
+            return self.snapshot()
 
-    return Handler
+    def record(self, row):
+        with self.lock:
+            self.state["count"] += 1
+            self.logs.appendleft(row)
+
+    def run(self, host, port, topic):
+        client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, manual_ack=True)
+        client.connect_timeout = 6
+        result = "已停止"
+        try:
+            client.connect(host, port)
+            if self.kind == "pub":
+                self.publish(client, topic)
+                result = "发布完成"
+            else:
+                self.receive(client, topic)
+        except Exception as exc:
+            result = f"失败 · {exc}"
+        finally:
+            client.disconnect()
+            self.update(active=False, status="已停止" if self.stop.is_set() else result)
+
+    def publish(self, client, topic):
+        connected = Event()
+        errors = []
+
+        def on_connect(client, userdata, flags, code, props):
+            if code.is_failure:
+                errors.append(str(code))
+            connected.set()
+
+        client.on_connect = on_connect
+        client.loop_start()
+        try:
+            if not connected.wait(8) or errors:
+                raise ConnectionError(errors[0] if errors else "连接超时")
+            self.update(status="发布中")
+            for i, row in enumerate(self.rows):
+                self.gate.wait()
+                if self.stop.is_set():
+                    break
+                payload = dict(zip(("timestamp", *SENSORS), row))
+                info = client.publish(topic, json.dumps(payload), qos=1)
+                info.wait_for_publish(timeout=10)
+                if not info.is_published():
+                    raise TimeoutError("未收到 Broker 确认")
+                self.record(row)
+                if i + 1 < len(self.rows):
+                    self.stop.wait(1 / self.rate)
+        finally:
+            client.disconnect()
+            client.loop_stop()
+
+    def receive(self, client, topic):
+        def on_connect(client, userdata, flags, code, props):
+            if code.is_failure or client.subscribe(topic, qos=1)[0] != mqtt.MQTT_ERR_SUCCESS:
+                raise ConnectionError("连接或订阅请求失败")
+            self.update(status="等待订阅确认")
+
+        def on_subscribe(client, userdata, mid, codes, props):
+            if not codes or codes[0].is_failure:
+                raise ConnectionError("订阅被拒绝")
+            self.update(status="已订阅")
+
+        def on_message(client, userdata, message):
+            try:
+                row = parse_record(message.payload)
+            except (ValueError, KeyError, TypeError, OverflowError):
+                with self.lock:
+                    self.state["rejected"] += 1
+            else:
+                store_reading(db, row)
+                self.record(row)
+            if client.ack(message.mid, message.qos) != mqtt.MQTT_ERR_SUCCESS:
+                raise ConnectionError("消息确认失败")
+
+        client.on_connect = on_connect
+        client.on_subscribe = on_subscribe
+        client.on_message = on_message
+        with closing(sqlite3.connect(app.config["DATABASE"])) as db:
+            create_table(db)
+            deadline = monotonic() + 10
+            while not self.stop.is_set():
+                if client.loop(timeout=0.25) != mqtt.MQTT_ERR_SUCCESS:
+                    self.update(status="重连中")
+                    while not self.stop.wait(2):
+                        try:
+                            client.reconnect()
+                            deadline = monotonic() + 10
+                            break
+                        except OSError:
+                            continue
+                if not self.stop.is_set() and self.state["status"] != "已订阅" and monotonic() > deadline:
+                    raise TimeoutError("订阅确认超时")
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--db", type=Path, default=ROOT / "measurements.db")
-    parser.add_argument("--port", type=int, default=8000)
-    args = parser.parse_args()
-    if not 1 <= args.port <= 65535:
-        parser.error("--port must be between 1 and 65535")
-    server = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(args.db))
-    print(f"Dashboard: http://127.0.0.1:{args.port}/", flush=True)
-    print(f"Database: {args.db.resolve()}", flush=True)
+jobs = {kind: Job(kind) for kind in ("pub", "sub")}
+
+
+@app.get("/")
+def home():
+    return render_template("index.html", topic=TOPIC, first=DATA[0][0][:10], last=DATA[-1][0][:10])
+
+
+@app.get("/api/state")
+def state():
+    return {key: job.snapshot() for key, job in jobs.items()}
+
+
+@app.post("/api/<kind>/<action>")
+def control(kind, action):
+    if kind not in jobs or not request.is_json or request.headers.get("X-Console") != "1":
+        abort(400)
     try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        pass
-    finally:
-        server.server_close()
+        return jobs[kind].control(action, request.json)
+    except (ValueError, TypeError, AttributeError) as error:
+        return {"error": str(error)}, 400
+
+
+def hourly(rows):
+    groups = {}
+    for stamp, *values in rows:
+        groups.setdefault(stamp[:13], []).append(values)
+    means = {datetime.fromisoformat(k): [sum(col) / len(col) for col in zip(*group)]
+             for k, group in groups.items()}
+    if not means:
+        return []
+
+    points = []
+    # Keep gaps visible without expanding large empty time spans.
+    previous = None
+    for hour, values in means.items():
+        if previous and hour - previous > timedelta(hours=1):
+            points.append([(previous + timedelta(hours=1)).isoformat(), None, None])
+        baseline = means.get(hour - timedelta(days=1)) if hour.date() > date.min else None
+        points.append([hour.isoformat(), values, baseline])
+        previous = hour
+    return points
+
+
+@app.get("/api/analysis")
+def analysis():
+    rows = DATA
+    if request.args.get("source") == "db":
+        with closing(sqlite3.connect(app.config["DATABASE"])) as db:
+            create_table(db)
+            rows = db.execute("SELECT timestamp,temperature,humidity,pressure FROM readings ORDER BY timestamp").fetchall()
+    try:
+        rows = select(rows, request.args)
+    except ValueError as error:
+        return {"error": str(error)}, 400
+    stats = [[min(col), sum(col) / len(col), max(col)] for col in zip(*(r[1:] for r in rows))]
+    points = hourly(rows)
+    return dict(count=len(rows), last=rows[-1] if rows else None, stats=stats, points=points,
+                model=forecast(points), correlations=associations(rows))
 
 
 if __name__ == "__main__":
-    main()
+    app.run(host="127.0.0.1", port=5050, threaded=True)
