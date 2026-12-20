@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>环境传感器监测台</title>
+  <style>
+    :root { color-scheme: light; --ink:#193047; --muted:#60748a; --line:#dce6ec; --surface:#fff; --bg:#f3f7f8; --teal:#008d83; --blue:#356bb6; --amber:#c17b28; }
+    * { box-sizing:border-box; }
+    body { margin:0; background:var(--bg); color:var(--ink); font:15px/1.5 "Microsoft YaHei", "PingFang SC", system-ui, sans-serif; }
+    .hero { padding:32px max(22px,calc((100vw - 1180px)/2)); color:#f5ffff; background:linear-gradient(120deg,#103547,#126163 60%,#248478); }
+    .eyebrow { margin:0 0 4px; color:#bde5df; font-size:12px; letter-spacing:.18em; text-transform:uppercase; }
+    h1 { margin:0; font-size:clamp(25px,3vw,36px); letter-spacing:.02em; }
+    .subtitle { margin:8px 0 0; color:#d5ebe9; }
+    main { max-width:1180px; padding:25px 22px 48px; margin:auto; }
+    .toolbar { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:12px; margin-bottom:19px; }
+    .status { display:flex; flex-wrap:wrap; gap:10px; align-items:center; color:var(--muted); font-size:13px; }
+    .dot { width:9px; height:9px; border-radius:50%; display:inline-block; background:#b98a29; box-shadow:0 0 0 4px #f9edd3; }
+    .dot.ok { background:#158f75; box-shadow:0 0 0 4px #d9f2e9; }
+    .dot.error { background:#cf554e; box-shadow:0 0 0 4px #fce3df; }
+    .ranges { display:flex; gap:4px; padding:4px; background:#e6edef; border-radius:11px; }
+    button { cursor:pointer; border:0; border-radius:8px; padding:8px 12px; color:#506477; background:transparent; font:inherit; font-size:13px; }
+    button:hover { color:#173e56; background:#d5e2e5; }
+    button.active { color:#fff; background:#176a6b; box-shadow:0 2px 7px #176a6b30; }
+    .grid { display:grid; gap:15px; grid-template-columns:repeat(3,minmax(0,1fr)); }
+    .card { min-width:0; padding:21px; background:var(--surface); border:1px solid var(--line); border-radius:16px; box-shadow:0 5px 22px #2443550a; }
+    .label { color:var(--muted); font-size:13px; }
+    .reading { margin:7px 0 3px; font-size:clamp(29px,3vw,40px); font-weight:700; letter-spacing:-.035em; }
+    .unit { margin-left:5px; font-size:16px; font-weight:500; color:var(--muted); }
+    .mini { color:var(--muted); font-size:13px; }
+    .section-head { display:flex; justify-content:space-between; flex-wrap:wrap; align-items:baseline; gap:8px; margin:28px 0 12px; }
+    h2 { margin:0; font-size:20px; }
+    .section-head span { color:var(--muted); font-size:13px; }
+    .charts { display:grid; gap:15px; grid-template-columns:repeat(3,minmax(0,1fr)); }
+    .chart-title { display:flex; align-items:center; gap:8px; margin:0 0 8px; font-size:15px; font-weight:650; }
+    .swatch { width:10px; height:10px; border-radius:3px; }
+    canvas { width:100%; height:210px; display:block; }
+    .chart-foot { display:flex; justify-content:space-between; gap:8px; margin-top:6px; font-size:12px; color:var(--muted); }
+    .analysis { display:grid; gap:15px; grid-template-columns:repeat(4,minmax(0,1fr)); }
+    .stat-value { font-size:21px; font-weight:700; margin:7px 0 0; }
+    .note { margin-top:16px; color:var(--muted); font-size:12px; }
+    .empty { display:none; margin:25px 0; padding:25px; border:1px dashed #aac6c5; border-radius:14px; background:#fafdfe; color:#526c77; }
+    .empty.show { display:block; }
+    code { font-family:Consolas,monospace; font-size:.92em; }
+    @media (max-width:900px) { .charts { grid-template-columns:1fr; } .analysis { grid-template-columns:repeat(2,1fr); } }
+    @media (max-width:600px) { .grid,.analysis { grid-template-columns:1fr; } main { padding:20px 14px 40px; } .hero { padding:27px 18px; } }
+  </style>
+</head>
+<body>
+  <header class="hero">
+    <p class="eyebrow">IoT / ENVIRONMENT MONITOR</p>
+    <h1>环境传感器监测台</h1>
+    <p class="subtitle">MQTT 订阅数据 · 温度 / 相对湿度 / 气压 · 历史回放</p>
+  </header>
+  <main>
+    <div class="toolbar">
+      <div class="status"><span id="dot" class="dot"></span><span id="status">正在读取数据库…</span><span id="updated"></span></div>
+      <div class="ranges" role="group" aria-label="选择历史数据范围">
+        <button data-range="24h">末尾 24 小时</button><button data-range="7d" class="active">末尾 7 天</button><button data-range="30d">末尾 30 天</button><button data-range="all">全部</button>
+      </div>
+    </div>
+    <div id="empty" class="empty">数据库中还没有读数。先启动 Broker 和订阅端，再运行 <code>publisher.py</code> 发布历史数据；页面会自动刷新。</div>
+    <section class="grid" aria-label="最新读数">
+      <div class="card"><div class="label">最新温度</div><div class="reading"><span id="latest-temperature">—</span><span class="unit">°C</span></div><div class="mini" id="time-temperature">等待数据</div></div>
+      <div class="card"><div class="label">最新相对湿度</div><div class="reading"><span id="latest-humidity">—</span><span class="unit">% RH</span></div><div class="mini" id="time-humidity">等待数据</div></div>
+      <div class="card"><div class="label">最新气压</div><div class="reading"><span id="latest-pressure">—</span><span class="unit">hPa</span></div><div class="mini" id="time-pressure">等待数据</div></div>
+    </section>
+    <div class="section-head"><h2>历史曲线</h2><span id="range-info">按数据中的时间戳显示</span></div>
+    <section class="charts" aria-label="传感器历史曲线">
+      <div class="card"><p class="chart-title"><i class="swatch" style="background:var(--teal)"></i>温度 · °C</p><canvas id="chart-temperature" role="img" aria-label="温度历史曲线"></canvas><div class="chart-foot"><span id="min-temperature">最低 —</span><span id="max-temperature">最高 —</span></div></div>
+      <div class="card"><p class="chart-title"><i class="swatch" style="background:var(--blue)"></i>相对湿度 · %</p><canvas id="chart-humidity" role="img" aria-label="湿度历史曲线"></canvas><div class="chart-foot"><span id="min-humidity">最低 —</span><span id="max-humidity">最高 —</span></div></div>
+      <div class="card"><p class="chart-title"><i class="swatch" style="background:var(--amber)"></i>气压 · hPa</p><canvas id="chart-pressure" role="img" aria-label="气压历史曲线"></canvas><div class="chart-foot"><span id="min-pressure">最低 —</span><span id="max-pressure">最高 —</span></div></div>
+    </section>
+    <div class="section-head"><h2>所选时段分析</h2><span>统计按全部原始记录计算，曲线最多绘制约 600 点</span></div>
+    <section class="analysis" aria-label="所选时段统计">
+      <div class="card"><div class="label">平均温度</div><div class="stat-value" id="avg-temperature">—</div><div class="mini" id="change-temperature">首尾变化 —</div></div>
+      <div class="card"><div class="label">平均湿度</div><div class="stat-value" id="avg-humidity">—</div><div class="mini" id="change-humidity">首尾变化 —</div></div>
+      <div class="card"><div class="label">平均气压</div><div class="stat-value" id="avg-pressure">—</div><div class="mini" id="change-pressure">首尾变化 —</div></div>
+      <div class="card"><div class="label">温度与湿度相关系数</div><div class="stat-value" id="correlation">—</div><div class="mini">范围 −1 至 +1；仅描述线性关系</div></div>
+    </section>
+    <p class="note">这是历史传感器数据的模拟回放。卡片时间是原始采样时间，页面每 5 秒检查一次数据库更新；曲线按数据末尾时间选择范围。</p>
+  </main>
+  <script>
+    const sensors = {
+      temperature: {color:'#008d83',unit:'°C',digits:1},
+      humidity: {color:'#356bb6',unit:'%',digits:1},
+      pressure: {color:'#c17b28',unit:'hPa',digits:1}
+    };
+    let range = '7d';
+    let current = null;
+    const $ = id => document.getElementById(id);
+    const number = (value,digits=1) => Number(value).toFixed(digits);
+    const stamp = value => value ? value.replace('T',' ') : '—';
+
+    function draw(canvas, rows, key, color) {
+      const width = canvas.clientWidth, height = canvas.clientHeight;
+      if (!width || !height) return;
+      const ratio = window.devicePixelRatio || 1;
+      canvas.width = Math.round(width*ratio); canvas.height = Math.round(height*ratio);
+      const ctx = canvas.getContext('2d'); ctx.scale(ratio,ratio);
+      ctx.clearRect(0,0,width,height);
+      const left=42, right=10, top=13, bottom=30, plotW=width-left-right, plotH=height-top-bottom;
+      ctx.font='11px system-ui'; ctx.fillStyle='#758999'; ctx.strokeStyle='#e4ebee'; ctx.lineWidth=1;
+      if (!rows.length) { ctx.fillText('暂无数据',left+10,top+plotH/2); return; }
+      const values=rows.map(row=>row[key]);
+      let low=Math.min(...values), high=Math.max(...values);
+      const pad=Math.max((high-low)*.1, key==='pressure' ? 1 : .5);
+      low-=pad; high+=pad;
+      for(let i=0;i<=3;i++) {
+        const y=top+plotH*i/3;
+        ctx.beginPath(); ctx.moveTo(left,y); ctx.lineTo(width-right,y); ctx.stroke();
+        ctx.fillText(number(high-(high-low)*i/3,high-low<5?1:0),2,y+4);
+      }
+      const x=i=>left+(rows.length===1 ? plotW/2 : i*plotW/(rows.length-1));
+      const y=v=>top+(high-v)*plotH/(high-low);
+      ctx.beginPath(); rows.forEach((row,i)=>i ? ctx.lineTo(x(i),y(row[key])) : ctx.moveTo(x(i),y(row[key])));
+      ctx.strokeStyle=color; ctx.lineWidth=2; ctx.lineJoin='round'; ctx.stroke();
+      if(rows.length===1) { ctx.beginPath(); ctx.arc(x(0),y(values[0]),3,0,Math.PI*2); ctx.fillStyle=color; ctx.fill(); }
+      const first=stamp(rows[0].timestamp).slice(5,16), last=stamp(rows.at(-1).timestamp).slice(5,16);
+      ctx.fillStyle='#758999'; ctx.textAlign='left'; ctx.fillText(first,left,height-8);
+      ctx.textAlign='right'; ctx.fillText(last,width-right,height-8);
+    }
+
+    function render(data) {
+      current=data;
+      const hasData=Boolean(data.latest);
+      $('empty').classList.toggle('show',!hasData);
+      $('dot').className='dot '+(hasData?'ok':'');
+      $('status').textContent=hasData ? `已存储 · 所选时段 ${data.total.toLocaleString()} 条` : '等待订阅数据';
+      $('updated').textContent=`页面检查时间 ${new Date().toLocaleTimeString('zh-CN')}`;
+      $('range-info').textContent=hasData ? `最新采样 ${stamp(data.latest.timestamp)} · 曲线 ${data.shown.toLocaleString()} 点` : '按数据中的时间戳显示';
+      for(const [key,meta] of Object.entries(sensors)) {
+        $(`latest-${key}`).textContent=hasData?number(data.latest[key],meta.digits):'—';
+        $(`time-${key}`).textContent=hasData?`采样于 ${stamp(data.latest.timestamp)}`:'等待数据';
+        $(`min-${key}`).textContent=hasData?`最低 ${number(data.stats[key].min)}`:'最低 —';
+        $(`max-${key}`).textContent=hasData?`最高 ${number(data.stats[key].max)}`:'最高 —';
+        $(`avg-${key}`).textContent=hasData?`${number(data.stats[key].mean)} ${meta.unit}`:'—';
+        $(`change-${key}`).textContent=hasData?`首尾变化 ${data.stats[key].change>=0?'+':''}${number(data.stats[key].change)} ${meta.unit}`:'首尾变化 —';
+        draw($(`chart-${key}`),data.readings,key,meta.color);
+      }
+      $('correlation').textContent=hasData&&data.correlation!==null?number(data.correlation,2):'—';
+    }
+
+    async function refresh() {
+      try {
+        const response=await fetch(`/api/readings?range=${range}`,{cache:'no-store'});
+        const data=await response.json();
+        if(!response.ok) throw Error(data.error || '读取失败');
+        render(data);
+      } catch(error) {
+        $('dot').className='dot error'; $('status').textContent=`读取失败：${error.message}`;
+      }
+    }
+    document.querySelectorAll('[data-range]').forEach(button=>button.addEventListener('click',()=>{
+      range=button.dataset.range;
+      document.querySelectorAll('[data-range]').forEach(item=>item.classList.toggle('active',item===button));
+      refresh();
+    }));
+    window.addEventListener('resize',()=>{ if(current) render(current); });
+    refresh(); setInterval(refresh,5000);
+  </script>
+</body>
+</html>
