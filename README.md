@@ -2,6 +2,10 @@
 
 [需求、设计和软件使用说明书](项目说明书.html) 可下载后用浏览器打开或打印。另见 [答辩演示流程](演示流程.md)。
 
+## Windows 免安装版
+
+[下载仓库 ZIP](https://github.com/Elysiumgo/IoT_final/archive/refs/heads/main.zip) 并完整解压，打开 [Windows-x64](Windows-x64) 文件夹，双击 `ZhiHou.exe`。请保留同级 `_internal` 文件夹，单独下载 EXE 无法运行。浏览器会自动打开 [本机控制台](http://127.0.0.1:5050/)。先连接订阅，看到“已订阅”后再发布数据。
+
 ## 单机一键启动与分机部署
 
 Windows 成品包需完整解压到可写目录，保留同级 _internal，双击 ZhiHou.exe。源码版在仓库根目录使用 Python 3.12 执行下列命令。
