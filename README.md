@@ -6,6 +6,16 @@
 
 [下载仓库 ZIP](https://github.com/Elysiumgo/IoT_final/archive/refs/heads/main.zip) 并完整解压，打开 [Windows-x64](Windows-x64) 文件夹，双击 `ZhiHou.exe`。请保留同级 `_internal` 文件夹，单独下载 EXE 无法运行。浏览器会自动打开 [本机控制台](http://127.0.0.1:5050/)。先连接订阅，看到“已订阅”后再发布数据。
 
+## 四角色自动验收
+
+关闭占用 1883、15050、15051、15052 端口的程序。在安装了 64 位 Python 3.12 和 py 启动器的 Windows x64 上双击 [tools/Build-Windows.cmd](tools/Build-Windows.cmd)。仅运行免安装版无需 Python。
+
+- 已有 `Windows-x64` 时，在临时目录运行四份独立副本，跳过已有数据库，不改动原程序和数据。
+- 成品目录缺失时，在临时环境安装依赖、运行单元测试并构建。验收通过后才复制到目标目录。默认使用 pip 配置的源。离线时把与 [锁定版本](tools/requirements-win.txt) 对应的完整 Windows wheel 集放到 `tools/wheels/`。已存在但不完整的成品目录需先移走备份。
+- 跨平台验收源码时，先按下文安装项目依赖，再用该环境执行 `python tools/prepare.py --source`。此模式不检测 Windows EXE。
+
+脚本启动代理、发布端和两个独立接收端，重复发送同一批 20 条。预期两端各收到 40 条，各自库内保留 20 行。脚本还检查图表资源、8,203 组课程数据及六小时预测。出现 PASS 表示自动检查通过，界面和跨机通信仍需现场验证。
+
 ## 单机一键启动与分机部署
 
 Windows 成品包需完整解压到可写目录，保留同级 _internal，双击 ZhiHou.exe。源码版在仓库根目录使用 Python 3.12 执行下列命令。
